@@ -39,7 +39,8 @@ from PyQt5.QtWidgets import (
 from sr530_controller import (
     SR530Controller,
     SENSITIVITY_TABLE,
-    TIME_CONSTANT_TABLE,
+    PRE_TIME_CONSTANT_TABLE,
+    POST_TIME_CONSTANT_TABLE,
 )
 
 _RESERVE_LABELS = ["Low Noise", "Normal", "High Reserve"]
@@ -77,8 +78,10 @@ class _PollThread(QThread):
                 break
             elapsed = time.time() - t0
             sleep_ms = self._interval_ms - int(elapsed * 1000)
-            if sleep_ms > 0:
-                self.msleep(sleep_ms)
+            while sleep_ms > 0 and self._running:
+                step = min(100, sleep_ms)
+                self.msleep(step)
+                sleep_ms -= step
 
     def stop(self) -> None:
         self._running = False
@@ -110,10 +113,10 @@ class ConnectionTab(QWidget):
         grp = QGroupBox("Serial settings")
         form = QFormLayout(grp)
 
-        self._port_edit = QLineEdit("COM5")
+        self._port_edit = QLineEdit("COM11")
         form.addRow("Port:", self._port_edit)
 
-        self._baud_edit = QLineEdit("9600")
+        self._baud_edit = QLineEdit("19200")
         form.addRow("Baud rate:", self._baud_edit)
 
         self._timeout_spin = QDoubleSpinBox()
@@ -175,7 +178,7 @@ class ConnectionTab(QWidget):
         try:
             baud = int(self._baud_edit.text())
         except ValueError:
-            baud = 9600
+            baud = 19200
         timeout = self._timeout_spin.value()
 
         self._status_lbl.setText("Connecting…")
@@ -200,6 +203,9 @@ class ConnectionTab(QWidget):
             self._status_lbl.setStyleSheet("color: red; font-size: 13px;")
 
     def _on_disconnect(self) -> None:
+        # emit first: listeners stop/join the poll thread while the port is
+        # still open, so we never close a handle under a blocked read
+        self.disconnected.emit()
         if self._ctrl:
             try:
                 self._ctrl.disconnect()
@@ -212,7 +218,6 @@ class ConnectionTab(QWidget):
         self._connect_btn.setEnabled(True)
         self._disconnect_btn.setEnabled(False)
         self._test_btn.setEnabled(False)
-        self.disconnected.emit()
 
     def _on_test(self) -> None:
         if not self._ctrl:
@@ -299,16 +304,16 @@ class ParametersTab(QWidget):
         filt_form = QFormLayout(filt_grp)
 
         self._pre_tc_combo = QComboBox()
-        for idx in sorted(TIME_CONSTANT_TABLE):
-            self._pre_tc_combo.addItem(f"{TIME_CONSTANT_TABLE[idx]}", idx)
+        for idx in sorted(PRE_TIME_CONSTANT_TABLE):
+            self._pre_tc_combo.addItem(f"{PRE_TIME_CONSTANT_TABLE[idx]}", idx)
         self._pre_tc_combo.setMaximumWidth(160)
         self._pre_tc_combo.setEnabled(False)
         filt_form.addRow("Pre time constant:", self._pre_tc_combo)
         self._controls.append(self._pre_tc_combo)
 
         self._post_tc_combo = QComboBox()
-        for idx in sorted(TIME_CONSTANT_TABLE):
-            self._post_tc_combo.addItem(f"{TIME_CONSTANT_TABLE[idx]}", idx)
+        for idx in sorted(POST_TIME_CONSTANT_TABLE):
+            self._post_tc_combo.addItem(f"{POST_TIME_CONSTANT_TABLE[idx]}", idx)
         self._post_tc_combo.setMaximumWidth(160)
         self._post_tc_combo.setEnabled(False)
         filt_form.addRow("Post time constant:", self._post_tc_combo)
@@ -513,16 +518,16 @@ class MonitorTab(QWidget):
             return l
 
         g.addWidget(QLabel("X (in-phase):"),  0, 0)
-        self._x_frac_lbl  = _big();   g.addWidget(self._x_frac_lbl,  0, 1)
-        self._x_v_lbl     = _small(); g.addWidget(self._x_v_lbl,     0, 2)
+        self._x_v_lbl     = _big();   g.addWidget(self._x_v_lbl,     0, 1)
+        self._x_frac_lbl  = _small(); g.addWidget(self._x_frac_lbl,  0, 2)
 
         g.addWidget(QLabel("Y (quadrature):"), 1, 0)
-        self._y_frac_lbl  = _big();   g.addWidget(self._y_frac_lbl,  1, 1)
-        self._y_v_lbl     = _small(); g.addWidget(self._y_v_lbl,     1, 2)
+        self._y_v_lbl     = _big();   g.addWidget(self._y_v_lbl,     1, 1)
+        self._y_frac_lbl  = _small(); g.addWidget(self._y_frac_lbl,  1, 2)
 
         g.addWidget(QLabel("R (magnitude):"), 2, 0)
-        self._r_frac_lbl  = _big();   g.addWidget(self._r_frac_lbl,  2, 1)
-        self._r_v_lbl     = _small(); g.addWidget(self._r_v_lbl,     2, 2)
+        self._r_v_lbl     = _big();   g.addWidget(self._r_v_lbl,     2, 1)
+        self._r_frac_lbl  = _small(); g.addWidget(self._r_frac_lbl,  2, 2)
 
         g.addWidget(QLabel("θ (phase):"),     3, 0)
         self._theta_lbl   = _big();   g.addWidget(self._theta_lbl,   3, 1)
@@ -541,7 +546,7 @@ class MonitorTab(QWidget):
         try:
             import pyqtgraph as pg
             pw = pg.PlotWidget(title="X output — live")
-            pw.setLabel("left", "X (fraction FS)")
+            pw.setLabel("left", "X (V)")
             pw.setLabel("bottom", "Sample #")
             pw.showGrid(x=True, y=True, alpha=0.3)
             pw.setMinimumHeight(180)
@@ -577,10 +582,13 @@ class MonitorTab(QWidget):
         self._poll_thread.start()
 
     def _stop_polling(self) -> None:
-        if self._poll_thread is not None:
-            self._poll_thread.stop()
-            self._poll_thread.wait(3000)
-            self._poll_thread = None
+        thread = self._poll_thread
+        if thread is None:
+            return
+        thread.stop()
+        if not thread.wait(3000):
+            thread.wait()   # never abandon a running QThread (fatal on GC)
+        self._poll_thread = None
 
     def _read_once(self) -> None:
         if not self._ctrl:
@@ -597,30 +605,35 @@ class MonitorTab(QWidget):
     # -- Snapshot handler --
 
     def _on_snapshot(self, snap: dict) -> None:
-        self._x_frac_lbl.setText(f"{snap['x']:+.4f} FS")
-        self._y_frac_lbl.setText(f"{snap['y']:+.4f} FS")
-        self._r_frac_lbl.setText(f"{snap['r']:.4f} FS")
-        self._x_v_lbl.setText(f"{snap['x_v']:+.6f} V")
-        self._y_v_lbl.setText(f"{snap['y_v']:+.6f} V")
-        self._r_v_lbl.setText(f"{snap['r_v']:.6f} V")
+        self._x_v_lbl.setText(f"{snap['x']:+.6G} V")
+        self._y_v_lbl.setText(f"{snap['y']:+.6G} V")
+        self._r_v_lbl.setText(f"{snap['r']:.6G} V")
+        self._x_frac_lbl.setText(f"{snap['x_frac'] * 100:+.2f}% FS")
+        self._y_frac_lbl.setText(f"{snap['y_frac'] * 100:+.2f}% FS")
+        self._r_frac_lbl.setText(f"{snap['r_frac'] * 100:.2f}% FS")
         self._theta_lbl.setText(f"{snap['theta']:+.2f}")
         self._freq_lbl.setText(f"{snap['frequency']:.4f}")
         self._sens_lbl.setText(snap["sensitivity"])
 
         overloaded = snap["overloaded"]
         unlocked   = snap["unlocked"]
+        no_ref     = snap["no_reference"]
 
         self._overload_lbl.setText("Overload: YES" if overloaded else "Overload: OK")
         self._overload_lbl.setStyleSheet(
             f"padding: 4px 12px; border-radius: 4px; font-weight: bold; color: white;"
             f"background: {'#F44336' if overloaded else '#4CAF50'};"
         )
-        self._unlock_lbl.setText(
-            "Reference: UNLOCKED" if unlocked else "Reference: Locked"
-        )
+        if no_ref:
+            ref_text, ref_color = "Reference: MISSING", "#F44336"
+        elif unlocked:
+            ref_text, ref_color = "Reference: UNLOCKED", "#FF9800"
+        else:
+            ref_text, ref_color = "Reference: Locked", "#4CAF50"
+        self._unlock_lbl.setText(ref_text)
         self._unlock_lbl.setStyleSheet(
             f"padding: 4px 12px; border-radius: 4px; font-weight: bold; color: white;"
-            f"background: {'#FF9800' if unlocked else '#4CAF50'};"
+            f"background: {ref_color};"
         )
 
         if self._plot_line is not None:
@@ -637,6 +650,10 @@ class MonitorTab(QWidget):
             "padding: 4px 12px; border-radius: 4px;"
             "background: #F44336; color: white; font-weight: bold;"
         )
+        thread = self.sender()
+        if thread is None or thread is not self._poll_thread:
+            return   # stale signal from an already-replaced thread
+        thread.wait()
         self._poll_thread = None
         self._auto_cb.setChecked(False)
 
